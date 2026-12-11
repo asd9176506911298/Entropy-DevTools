@@ -1,9 +1,11 @@
-# Entropy DevTools (BepInEx 5 plugin)
-
+# Entropy DevTools (BepInEx 5 plugin
+- https://github.com/BepInEx/BepInEx/releases/latest
+- BepInEx_win_x64_5.x.xx.x.zip
 - Forces `GameManager.debugBuild = true` and turns `Cheats.cheatsOn` on at startup (both configurable).
 - Free camera keyboard controls, faster flight, Shift boost, mouse look.
 - Collider overlay (F9).
-
+# Cheat Engine Table (.ct)
+- https://github.com/asd9176506911298/Cheat-Engine-CT/tree/main/Entropy
 ## Build
 
 1. Install the .NET SDK (6 or newer) or Visual Studio.
