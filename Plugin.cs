@@ -10,7 +10,7 @@ using UnityEngine.InputSystem;
 
 namespace EntropyDevTools
 {
-    [BepInPlugin("local.entropy.devtools", "Entropy DevTools", "1.1.0")]
+    [BepInPlugin("local.entropy.devtools", "Entropy DevTools", "1.2.0")]
     public class Plugin : BaseUnityPlugin
     {
         // Plain C# object: keeps working even if this plugin's GameObject gets destroyed by the game.
@@ -91,6 +91,13 @@ namespace EntropyDevTools
         private ConfigEntry<bool> cColTriggers;
         private ConfigEntry<bool> cMeshEdges;
         private ConfigEntry<int> cMeshMaxTris;
+        private ConfigEntry<Key> cRadiusUpKey;
+        private ConfigEntry<Key> cRadiusDownKey;
+        private ConfigEntry<float> cRadiusStep;
+
+        private ConfigEntry<Key> cProbeKey;
+        private ConfigEntry<float> cProbeRange;
+        private ConfigEntry<float> cProbeSpacing;
 
         // ---------------------------------------------------------------- reflection (private members of the game)
         private const BindingFlags BF = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
@@ -106,7 +113,18 @@ namespace EntropyDevTools
         private float savedExp;
 
         private bool showColliders;
+        private bool showProbes;
         private float nextScan;
+        private float slopeLimit = 45f;
+
+        private struct Probe
+        {
+            public Vector3 point;
+            public Vector3 normal;
+            public bool steep;
+        }
+        private readonly List<Probe> probes = new List<Probe>();
+        private readonly RaycastHit[] rayHits = new RaycastHit[16];
         private Camera viewCam;
         private readonly Collider[] buffer = new Collider[4096];
         private readonly List<Collider> cols = new List<Collider>();
@@ -159,6 +177,15 @@ namespace EntropyDevTools
                 "Draw wireframe of small readable mesh colliders. Others fall back to their bounding box.");
             cMeshMaxTris = cfg.Bind("Colliders", "MeshMaxTriangles", 200,
                 "Mesh colliders with more triangles than this are drawn as a bounding box.");
+
+            cRadiusUpKey = cfg.Bind("Colliders", "RadiusUpKey", Key.PageUp, "Increase the collider radius while playing.");
+            cRadiusDownKey = cfg.Bind("Colliders", "RadiusDownKey", Key.PageDown, "Decrease the collider radius while playing.");
+            cRadiusStep = cfg.Bind("Colliders", "RadiusStep", 5f, "How much one key press changes the radius.");
+
+            cProbeKey = cfg.Bind("Probes", "ToggleKey", Key.F10,
+                "Toggle surface probes around the player (red = steeper than the player's slope limit, i.e. blocks walking).");
+            cProbeRange = cfg.Bind("Probes", "Range", 6f, "Half-size of the probe grid around the player, in units.");
+            cProbeSpacing = cfg.Bind("Probes", "Spacing", 0.5f, "Distance between probe points.");
 
             log.LogInfo("Entropy DevTools loaded. Collider overlay key: " + cColKey.Value);
         }
@@ -238,12 +265,44 @@ namespace EntropyDevTools
                 Notify(showColliders ? "Collider overlay ON" : "Collider overlay OFF");
             }
 
+            if (kb != null)
+            {
+                if (kb[cRadiusUpKey.Value].wasPressedThisFrame)
+                {
+                    ChangeRadius(cRadiusStep.Value);
+                }
+                else if (kb[cRadiusDownKey.Value].wasPressedThisFrame)
+                {
+                    ChangeRadius(-cRadiusStep.Value);
+                }
+
+                if (kb[cProbeKey.Value].wasPressedThisFrame)
+                {
+                    showProbes = !showProbes;
+                    Notify(showProbes ? "Surface probes ON" : "Surface probes OFF");
+                }
+            }
+
             viewCam = freeCamCamera != null ? freeCamCamera : Camera.main;
-            if (showColliders && viewCam != null && Time.unscaledTime >= nextScan)
+            if ((showColliders || showProbes) && viewCam != null && Time.unscaledTime >= nextScan)
             {
                 nextScan = Time.unscaledTime + 0.25f;
-                ScanColliders(viewCam.transform.position);
+                if (showColliders)
+                {
+                    ScanColliders(viewCam.transform.position);
+                }
+                if (showProbes)
+                {
+                    ScanProbes();
+                }
             }
+        }
+
+        private void ChangeRadius(float delta)
+        {
+            cColRadius.Value = Mathf.Clamp(cColRadius.Value + delta, 2f, 300f);
+            nextScan = 0f; // rescan right away
+            Notify("Collider radius: " + cColRadius.Value.ToString("0"));
         }
 
         private void Notify(string msg)
@@ -437,11 +496,94 @@ namespace EntropyDevTools
                     cols.Add(buffer[i]);
                 }
             }
+
+            // Nearest first, so the line budget is spent on what is close to you.
+            cols.Sort((a, b) => (a.bounds.center - center).sqrMagnitude.CompareTo((b.bounds.center - center).sqrMagnitude));
+        }
+
+        // Closest hit that is not the player's own CharacterController.
+        private bool CastFirst(Vector3 origin, Vector3 dir, float dist, out RaycastHit best)
+        {
+            best = default(RaycastHit);
+            int n = Physics.RaycastNonAlloc(origin, dir, rayHits, dist, ~0, QueryTriggerInteraction.Ignore);
+            float bestDist = float.MaxValue;
+            bool found = false;
+            for (int i = 0; i < n; i++)
+            {
+                if (rayHits[i].collider is CharacterController)
+                {
+                    continue;
+                }
+                if (rayHits[i].distance < bestDist)
+                {
+                    bestDist = rayHits[i].distance;
+                    best = rayHits[i];
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        // Samples the surfaces around the player. This shows what actually blocks walking, including
+        // steep slopes that have no collider of their own (the game also reverts "illegal climbs").
+        private void ScanProbes()
+        {
+            probes.Clear();
+
+            PlayerMovement pm = PlayerMovement.Get();
+            if (pm == null)
+            {
+                return;
+            }
+            CharacterController cc = pm.GetComponent<CharacterController>();
+            if (cc != null)
+            {
+                slopeLimit = cc.slopeLimit;
+            }
+
+            Vector3 pos = pm.transform.position;
+            float range = Mathf.Max(1f, cProbeRange.Value);
+            float step = Mathf.Max(0.2f, cProbeSpacing.Value);
+            RaycastHit hit;
+
+            // 1) vertical grid: finds the ground and its steepness
+            for (float x = -range; x <= range; x += step)
+            {
+                for (float z = -range; z <= range; z += step)
+                {
+                    Vector3 o = new Vector3(pos.x + x, pos.y + 3f, pos.z + z);
+                    if (CastFirst(o, Vector3.down, 8f, out hit))
+                    {
+                        AddProbe(hit);
+                    }
+                }
+            }
+
+            // 2) horizontal ring at waist height: finds walls
+            float h = cc != null ? cc.height * 0.5f : 0.9f;
+            Vector3 mid = pos + Vector3.up * h;
+            for (int a = 0; a < 360; a += 10)
+            {
+                Vector3 dir = Quaternion.Euler(0f, a, 0f) * Vector3.forward;
+                if (CastFirst(mid, dir, range, out hit))
+                {
+                    AddProbe(hit);
+                }
+            }
+        }
+
+        private void AddProbe(RaycastHit hit)
+        {
+            Probe p = new Probe();
+            p.point = hit.point;
+            p.normal = hit.normal;
+            p.steep = Vector3.Angle(hit.normal, Vector3.up) > slopeLimit;
+            probes.Add(p);
         }
 
         public void OnGUI()
         {
-            if (!showColliders || viewCam == null || Event.current.type != EventType.Repaint)
+            if ((!showColliders && !showProbes) || viewCam == null || Event.current.type != EventType.Repaint)
             {
                 return;
             }
@@ -455,22 +597,46 @@ namespace EntropyDevTools
 
             Color savedColor = GUI.color;
             Matrix4x4 savedMatrix = GUI.matrix;
-            lineBudget = 6000;
+            lineBudget = 12000;
 
-            for (int i = 0; i < cols.Count && lineBudget > 0; i++)
+            if (showProbes)
             {
-                Collider c = cols[i];
-                if (c != null && c.enabled)
+                Color walk = new Color(0.5f, 1f, 0.5f, 0.45f);
+                Color steepColor = new Color(1f, 0.2f, 0.2f, 0.95f);
+                for (int i = 0; i < probes.Count; i++)
                 {
-                    DrawCollider(c);
+                    Probe p = probes[i];
+                    WLine(p.point, p.point + p.normal * 0.3f, p.steep ? steepColor : walk);
+                }
+            }
+
+            if (showColliders)
+            {
+                for (int i = 0; i < cols.Count && lineBudget > 0; i++)
+                {
+                    Collider c = cols[i];
+                    if (c != null && c.enabled)
+                    {
+                        DrawCollider(c);
+                    }
                 }
             }
 
             GUI.matrix = savedMatrix;
             GUI.color = new Color(1f, 1f, 0.4f, 1f);
-            GUI.Label(new Rect(10f, 40f, 520f, 24f),
-                "Colliders: " + cols.Count + "   radius " + cColRadius.Value.ToString("0") +
-                "   [" + cColKey.Value + "] toggle");
+            string text = "";
+            if (showColliders)
+            {
+                text += "Colliders: " + cols.Count + "  radius " + cColRadius.Value.ToString("0") +
+                        "  [" + cColKey.Value + "] toggle  [" + cRadiusDownKey.Value + "/" + cRadiusUpKey.Value + "] radius\n" +
+                        "green=solid  orange=trigger  magenta=character  cyan=mesh (bounding box only unless wireframe)\n";
+            }
+            if (showProbes)
+            {
+                text += "Probes: " + probes.Count + "  slope limit " + slopeLimit.ToString("0") +
+                        "  [" + cProbeKey.Value + "] toggle  red = too steep to walk";
+            }
+            GUI.Label(new Rect(10f, 40f, 1100f, 60f), text);
             GUI.color = savedColor;
         }
 
